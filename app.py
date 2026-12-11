@@ -1,8 +1,11 @@
+from datetime import datetime
 import os
 import time
+from zoneinfo import ZoneInfo
 import gspread
 from google.oauth2.service_account import Credentials
 import jdatetime
+import requests
 import streamlit as st
 
 st.set_page_config(page_title="میگرانا - رزرو مشاوره", layout="centered")
@@ -11,6 +14,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
+IRAN_TZ = ZoneInfo("Asia/Tehran")
 
 
 # --- اتصال امن به Google Sheets ---
@@ -23,6 +27,30 @@ def get_gsheet():
   client = gspread.authorize(creds)
   sheet = client.open("Migrana_Leads").sheet1
   return sheet
+
+
+def get_iran_jdatetime():
+  now_iran = datetime.now(IRAN_TZ)
+  return jdatetime.datetime.fromgregorian(datetime=now_iran)
+
+
+def send_receipt_to_telegram(
+    bot_token: str, chat_id: str, uploaded_file, caption: str
+) -> bool:
+  url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
+  files = {
+      "photo": (
+          uploaded_file.name,
+          uploaded_file.getvalue(),
+          uploaded_file.type or "image/jpeg",
+      )
+  }
+  data = {
+      "chat_id": str(chat_id),
+      "caption": caption,
+  }
+  response = requests.post(url, data=data, files=files, timeout=20)
+  return response.ok
 
 
 # --- هدر صفحه و لوگو ---
@@ -76,6 +104,7 @@ with st.form("client_form"):
     marital_status = "-"
     travel_history = "-"
     payment_code = "رایگان"
+    receipt_file = None
 
   else:  # مشاوره اختصاصی (دارای هزینه)
     new_name = st.text_input("نام و نام خانوادگی *")
@@ -92,10 +121,13 @@ with st.form("client_form"):
 
     st.info(
         "💳 هزینه مشاوره اختصاصی: ۳۵۰ هزار تومان به نام محمدرضا فروغی. لطفاً به"
-        " شماره کارت `5859471028554321` واریز کرده و کد پیگیری را در زیر وارد"
-        " کنید."
+        " شماره کارت `5859471028554321` واریز کرده و تصویر رسید واریز را"
+        " آپلود کنید."
     )
-    payment_code = st.text_input("شماره پیگیری یا کد تراکنش بانکی *")
+    receipt_file = st.file_uploader(
+        "آپلود تصویر رسید واریز *", type=["png", "jpg", "jpeg", "webp"]
+    )
+    payment_code = st.text_input("شماره پیگیری یا کد تراکنش بانکی (اختیاری)")
 
   submit_button = st.form_submit_button(label="ثبت نهایی درخواست")
 
@@ -104,34 +136,35 @@ with st.form("client_form"):
       st.error("لطفاً نام و شماره تماس خود را وارد کنید!")
     elif (
         consultation_type == "مشاوره اختصاصی (دارای هزینه)"
-        and not payment_code.strip()
+        and receipt_file is None
     ):
-      st.error("لطفاً شماره پیگیری پرداخت را وارد کنید!")
+      st.error("لطفاً تصویر رسید واریزی را آپلود کنید!")
     else:
       saved = False
-      last_stage = ""
       last_error = None
+      new_id = None
+      current_time = ""
 
       for attempt in range(3):
         try:
-          last_stage = "get_gsheet"
           sheet = get_gsheet()
 
-          last_stage = "get_all_values"
           existing_records = sheet.get_all_values()
           new_id = len(existing_records) if len(existing_records) > 0 else 1
 
-          now = jdatetime.datetime.now()
+          now = get_iran_jdatetime()
           current_time = now.strftime("%Y/%m/%d - %H:%M:%S")
           today_shamsi = now.strftime("%Y/%m/%d")
+
+          code_clean = payment_code.strip() if payment_code.strip() else "-"
 
           if consultation_type == "ارزیابی رایگان":
             notes_info = "نوع درخواست: ارزیابی رایگان"
           else:
             notes_info = (
                 f"مدرک: {new_education} | سن: {new_age} | تأهل:"
-                f" {marital_status} | سابقه سفر: {travel_history} | کد پیگیری:"
-                f" {payment_code.strip()}"
+                f" {marital_status} | سابقه سفر: {travel_history or '-'} | کد"
+                f" پیگیری: {code_clean} | رسید: آپلود شد"
             )
 
           new_row = [
@@ -145,7 +178,6 @@ with st.form("client_form"):
               "12:00",
           ]
 
-          last_stage = "append_row"
           sheet.append_row(new_row)
           saved = True
           break
@@ -156,13 +188,44 @@ with st.form("client_form"):
           time.sleep(1)
 
       if saved:
-        st.success(
-            "درخواست شما با موفقیت ثبت شد! به زودی با شما تماس خواهیم گرفت."
-        )
+        receipt_sent = True
+        if (
+            consultation_type == "مشاوره اختصاصی (دارای هزینه)"
+            and receipt_file is not None
+        ):
+          try:
+            tg_token = st.secrets["telegram"]["bot_token"]
+            tg_chat_id = st.secrets["telegram"]["chat_id"]
+            code_clean = payment_code.strip() if payment_code.strip() else "-"
+            caption_text = (
+                f"🧾 رسید مشاوره اختصاصی میگرانا\n"
+                f"🆔 شناسه: #{new_id}\n"
+                f"👤 نام: {new_name.strip()}\n"
+                f"📞 شماره تماس: {new_phone.strip()}\n"
+                f"🎓 مدرک: {new_education} | سن: {new_age} | تأهل:"
+                f" {marital_status}\n"
+                f"✈️ سابقه سفر: {travel_history or '-'}\n"
+                f"🔢 کد پیگیری: {code_clean}\n"
+                f"🕒 زمان ثبت: {current_time}"
+            )
+            receipt_sent = send_receipt_to_telegram(
+                tg_token, tg_chat_id, receipt_file, caption_text
+            )
+          except Exception as tg_err:
+            print("TELEGRAM_RECEIPT_ERROR:", repr(tg_err), flush=True)
+            receipt_sent = False
+
+        if receipt_sent:
+          st.success(
+              "درخواست شما با موفقیت ثبت شد! به زودی با شما تماس خواهیم گرفت."
+          )
+        else:
+          st.warning(
+              "اطلاعات شما در سیستم ثبت شد، اما ارسال تصویر رسید به تلگرام با"
+              " خطا مواجه شد. لطفاً رسید را در واتساپ یا تلگرام نیز ارسال کنید."
+          )
       else:
-        print(
-            f"GOOGLE_SHEETS_ERROR [{last_stage}]:", repr(last_error), flush=True
-        )
+        print("GOOGLE_SHEETS_ERROR:", repr(last_error), flush=True)
         st.error(
             "خطایی در ثبت اطلاعات رخ داد. لطفاً مجدداً تلاش کنید یا در واتساپ"
             " پیام دهید."
